@@ -269,7 +269,17 @@ while [[ $# -gt 0 ]]; do
         echo "sudo: -C/--close-from is not supported by run0 bridge" >&2
         exit 1
         ;;
-      --prompt=*|--host=*|--other-user=*)
+      --prompt=*)
+        shift
+        ;;
+      --prompt)
+        if [[ $# -lt 2 ]]; then
+          echo "sudo: option '--prompt' requires an argument" >&2
+          exit 1
+        fi
+        shift 2
+        ;;
+      --host=*|--other-user=*)
         if [[ -z "${arg#*=}" ]]; then
           opt_name="${arg%%=*}"
           echo "sudo: option '$opt_name' requires an argument" >&2
@@ -277,7 +287,7 @@ while [[ $# -gt 0 ]]; do
         fi
         shift
         ;;
-      --prompt|--host|--other-user)
+      --host|--other-user)
         if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
           echo "sudo: option '$arg' requires an argument" >&2
           exit 1
@@ -331,12 +341,7 @@ while [[ $# -gt 0 ]]; do
       exit 1
     fi
     continue
-  elif [[ "$flag_chars" =~ ^p=(.*)$ ]]; then
-    if [[ -z "${BASH_REMATCH[1]}" ]]; then
-      echo "sudo: option requires an argument -- 'p'" >&2
-      show_usage >&2
-      exit 1
-    fi
+  elif [[ "$flag_chars" =~ ^p= ]]; then
     continue
   elif [[ "$flag_chars" =~ ^[CR]=(.*)$ ]]; then
     echo "sudo: -${flag_chars:0:1} is not supported by run0 bridge" >&2
@@ -451,7 +456,7 @@ while [[ $# -gt 0 ]]; do
         if [[ -n "$rest" ]]; then
           idx=$len
         else
-          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+          if [[ $# -eq 0 ]]; then
             echo "sudo: option requires an argument -- 'p'" >&2
             show_usage >&2
             exit 1
