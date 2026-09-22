@@ -1,0 +1,776 @@
+#!/usr/bin/env bash
+# sudo compatibility bridge for run0
+set -eo pipefail
+
+# Disable terminal background tint (unless requested otherwise via SUDO_BRIDGE_KEEP_TINT=1)
+if [[ "${SUDO_BRIDGE_KEEP_TINT:-0}" != "1" ]]; then
+  run0_opts=("--background=")
+else
+  run0_opts=()
+fi
+
+# Forward safe GUI, display, and locale environment variables
+gui_desktop_vars=(
+  DISPLAY
+  WAYLAND_DISPLAY
+  XDG_CURRENT_DESKTOP
+  XDG_SESSION_TYPE
+  COLOR_SCHEME
+  LANG
+  LC_ALL
+  LC_MESSAGES
+  LC_CTYPE
+  COLORTERM
+  TERM
+)
+
+for var in "${gui_desktop_vars[@]}"; do
+  if [[ -n "${!var:-}" ]]; then
+    run0_opts+=("--setenv=${var}=${!var}")
+  fi
+done
+
+target_user=""
+target_group=""
+chdir_path=""
+mode_shell=false
+mode_login=false
+
+mode_background=false
+mode_non_interactive=false
+mode_validate=false
+mode_list=false
+mode_set_home=false
+mode_reset_timestamp=false
+mode_remove_timestamp=false
+preserve_all_env=false
+preserve_env_vars=()
+custom_env_vars=()
+timeout_sec=""
+
+show_usage() {
+  cat << 'EOF'
+usage: sudo -h | -K | -k | -V
+usage: sudo -v [-ABkNnS] [-g group] [-h host] [-p prompt] [-u user]
+usage: sudo -l [-ABkNnS] [-g group] [-h host] [-p prompt] [-U user] [-u user] [command [arg ...]]
+usage: sudo [-ABbEHnPS] [-C num] [-D directory] [-g group] [-h host] [-p prompt]
+            [-R directory] [-T timeout] [-u user] [VAR=value ...] [-i | -s]
+            [command [arg ...]]
+EOF
+}
+
+show_help() {
+  cat << 'EOF'
+sudo - execute a command as another user (run0 compatibility bridge)
+
+Options:
+  -A, --askpass                 use a helper program for password prompts (accepted for compatibility)
+  -b, --background              run command in the background
+  -B, --bell                    ring bell when prompting (accepted for compatibility)
+  -C, --close-from=num          close all file descriptors >= num (not supported by run0 bridge)
+  -D, --chdir=directory         change the working directory before running command
+  -E, --preserve-env            preserve safe user environment variables
+      --preserve-env=list       preserve only specified environment variables
+  -g, --group=group             run command as the specified group name or ID
+  -h, --help                    display this help message and exit
+  -H, --set-home                set HOME variable to target user's home directory
+  -i, --login                   run login shell as the target user
+  -k, --reset-timestamp         invalidate user's cached credentials (delegated to run0 -k)
+  -K, --remove-timestamp        remove user's cached credentials entirely (delegated to run0 -K)
+  -l, --list                    list user's polkit authorization status (approximation of sudo -l)
+  -n, --non-interactive         non-interactive mode, no prompts are used
+  -P, --preserve-groups         preserve group vector instead of setting to target's (accepted for compatibility)
+  -p, --prompt=prompt           use the specified password prompt (handled by polkit; accepted for compatibility)
+  -R, --chroot=directory        change the root directory (not supported by run0 bridge)
+  -s, --shell                   run shell as the target user
+  -S, --stdin                   read password from standard input (accepted for compatibility)
+  -T, --command-timeout=sec     terminate command after the specified time limit
+  -u, --user=user               run command as the specified user name or ID (default: root)
+  -U, --other-user=user         in list mode, display privileges for user (accepted for compatibility)
+  -v, --validate                update user's cached credentials and exit
+  -V, --version                 display version information and exit
+  --                            stop processing command line arguments
+EOF
+}
+
+show_version() {
+  cat << 'EOF'
+Sudo compatibility bridge 1.5
+Backend: systemd-run0
+EOF
+}
+
+# Argument parser
+while [[ $# -gt 0 ]]; do
+  arg="$1"
+
+  # End of options
+  if [[ "$arg" == "--" ]]; then
+    shift
+    break
+  fi
+
+  # Environment variable assignments (VAR=value)
+  if [[ "$arg" =~ ^[a-zA-Z_][a-zA-Z0-9_]*= ]]; then
+    custom_env_vars+=("$arg")
+    shift
+    continue
+  fi
+
+  # Command boundary
+  if [[ "$arg" != -* ]] || [[ "$arg" == "-" ]]; then
+    break
+  fi
+
+  # Long options
+  if [[ "$arg" == --* ]]; then
+    case "$arg" in
+      --help)
+        show_help
+        exit 0
+        ;;
+      --version)
+        show_version
+        exit 0
+        ;;
+      --login)
+        mode_login=true
+        shift
+        ;;
+      --shell)
+        mode_shell=true
+        shift
+        ;;
+      --edit)
+        echo "sudo: -e/--edit is not supported by this run0 bridge" >&2
+        exit 1
+        ;;
+      --background)
+        mode_background=true
+        shift
+        ;;
+      --non-interactive)
+        mode_non_interactive=true
+        shift
+        ;;
+      --validate)
+        mode_validate=true
+        shift
+        ;;
+      --list)
+        mode_list=true
+        shift
+        ;;
+      --set-home)
+        mode_set_home=true
+        shift
+        ;;
+      --remove-timestamp)
+        mode_remove_timestamp=true
+        shift
+        ;;
+      --reset-timestamp)
+        mode_reset_timestamp=true
+        shift
+        ;;
+      --preserve-env)
+        preserve_all_env=true
+        shift
+        ;;
+      --preserve-env=*)
+        raw_var_list="${arg#*=}"
+        if [[ -z "$raw_var_list" ]]; then
+          echo "sudo: option '--preserve-env' requires an argument" >&2
+          exit 1
+        fi
+        IFS=',' read -ra var_list <<< "$raw_var_list"
+        for v in "${var_list[@]}"; do
+          if ! [[ "$v" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+            echo "sudo: invalid environment variable name '$v'" >&2
+            exit 1
+          fi
+          preserve_env_vars+=("$v")
+        done
+        shift
+        ;;
+      --user=*)
+        target_user="${arg#*=}"
+        if [[ -z "$target_user" ]]; then
+          echo "sudo: option '--user' requires an argument" >&2
+          exit 1
+        fi
+        shift
+        ;;
+      --user)
+        if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
+          echo "sudo: option '--user' requires an argument" >&2
+          exit 1
+        fi
+        target_user="$2"
+        shift 2
+        ;;
+      --group=*)
+        target_group="${arg#*=}"
+        if [[ -z "$target_group" ]]; then
+          echo "sudo: option '--group' requires an argument" >&2
+          exit 1
+        fi
+        shift
+        ;;
+      --group)
+        if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
+          echo "sudo: option '--group' requires an argument" >&2
+          exit 1
+        fi
+        target_group="$2"
+        shift 2
+        ;;
+      --chdir=*)
+        chdir_path="${arg#*=}"
+        if [[ -z "$chdir_path" ]]; then
+          echo "sudo: option '--chdir' requires an argument" >&2
+          exit 1
+        fi
+        shift
+        ;;
+      --chdir)
+        if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
+          echo "sudo: option '--chdir' requires an argument" >&2
+          exit 1
+        fi
+        chdir_path="$2"
+        shift 2
+        ;;
+      --command-timeout=*)
+        timeout_sec="${arg#*=}"
+        if [[ -z "$timeout_sec" ]] || ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
+          echo "sudo: invalid timeout value '$timeout_sec'" >&2
+          exit 1
+        fi
+        shift
+        ;;
+      --command-timeout)
+        if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
+          echo "sudo: option '--command-timeout' requires an argument" >&2
+          exit 1
+        fi
+        timeout_sec="$2"
+        if ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
+          echo "sudo: invalid timeout value '$timeout_sec'" >&2
+          exit 1
+        fi
+        shift 2
+        ;;
+      --chroot=*|--chroot)
+        echo "sudo: -R/--chroot is not supported by run0 bridge" >&2
+        exit 1
+        ;;
+      --close-from=*|--close-from)
+        echo "sudo: -C/--close-from is not supported by run0 bridge" >&2
+        exit 1
+        ;;
+      --prompt=*|--host=*|--other-user=*)
+        if [[ -z "${arg#*=}" ]]; then
+          opt_name="${arg%%=*}"
+          echo "sudo: option '$opt_name' requires an argument" >&2
+          exit 1
+        fi
+        shift
+        ;;
+      --prompt|--host|--other-user)
+        if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
+          echo "sudo: option '$arg' requires an argument" >&2
+          exit 1
+        fi
+        shift 2
+        ;;
+      --askpass|--stdin|--bell|--preserve-groups)
+        shift
+        ;;
+      *)
+        echo "sudo: unrecognized option '$arg'" >&2
+        echo "Try 'sudo --help' for more information." >&2
+        exit 1
+        ;;
+    esac
+    continue
+  fi
+
+  # Short options and clusters (-EHi etc.)
+  flag_chars="${arg:1}"
+  shift
+
+  if [[ "$flag_chars" =~ ^u=(.*)$ ]]; then
+    target_user="${BASH_REMATCH[1]}"
+    if [[ -z "$target_user" ]]; then
+      echo "sudo: option requires an argument -- 'u'" >&2
+      show_usage >&2
+      exit 1
+    fi
+    continue
+  elif [[ "$flag_chars" =~ ^g=(.*)$ ]]; then
+    target_group="${BASH_REMATCH[1]}"
+    if [[ -z "$target_group" ]]; then
+      echo "sudo: option requires an argument -- 'g'" >&2
+      show_usage >&2
+      exit 1
+    fi
+    continue
+  elif [[ "$flag_chars" =~ ^D=(.*)$ ]]; then
+    chdir_path="${BASH_REMATCH[1]}"
+    if [[ -z "$chdir_path" ]]; then
+      echo "sudo: option requires an argument -- 'D'" >&2
+      show_usage >&2
+      exit 1
+    fi
+    continue
+  elif [[ "$flag_chars" =~ ^T=(.*)$ ]]; then
+    timeout_sec="${BASH_REMATCH[1]}"
+    if [[ -z "$timeout_sec" ]] || ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
+      echo "sudo: invalid timeout value '$timeout_sec'" >&2
+      exit 1
+    fi
+    continue
+  elif [[ "$flag_chars" =~ ^p=(.*)$ ]]; then
+    if [[ -z "${BASH_REMATCH[1]}" ]]; then
+      echo "sudo: option requires an argument -- 'p'" >&2
+      show_usage >&2
+      exit 1
+    fi
+    continue
+  elif [[ "$flag_chars" =~ ^[CR]=(.*)$ ]]; then
+    echo "sudo: -${flag_chars:0:1} is not supported by run0 bridge" >&2
+    exit 1
+  elif [[ "$flag_chars" =~ ^U=(.*)$ ]]; then
+    if [[ -z "${BASH_REMATCH[1]}" ]]; then
+      echo "sudo: option requires an argument -- 'U'" >&2
+      show_usage >&2
+      exit 1
+    fi
+    continue
+  fi
+
+  idx=0
+  len=${#flag_chars}
+  while (( idx < len )); do
+    char="${flag_chars:idx:1}"
+    idx=$((idx + 1))
+
+    case "$char" in
+      h)
+        show_help
+        exit 0
+        ;;
+      V)
+        show_version
+        exit 0
+        ;;
+      i)
+        mode_login=true
+        ;;
+      s)
+        mode_shell=true
+        ;;
+      e)
+        echo "sudo: -e/--edit is not supported by this run0 bridge" >&2
+        exit 1
+        ;;
+      b)
+        mode_background=true
+        ;;
+      n)
+        mode_non_interactive=true
+        ;;
+      v)
+        mode_validate=true
+        ;;
+      l)
+        mode_list=true
+        ;;
+      K)
+        mode_remove_timestamp=true
+        ;;
+      k)
+        mode_reset_timestamp=true
+        ;;
+      E)
+        preserve_all_env=true
+        ;;
+      H)
+        mode_set_home=true
+        ;;
+      A|B|S|P)
+        ;;
+      u)
+        rest="${flag_chars:idx}"
+        if [[ -n "$rest" ]]; then
+          target_user="$rest"
+          idx=$len
+        else
+          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+            echo "sudo: option requires an argument -- 'u'" >&2
+            show_usage >&2
+            exit 1
+          fi
+          target_user="$1"
+          shift
+        fi
+        ;;
+      g)
+        rest="${flag_chars:idx}"
+        if [[ -n "$rest" ]]; then
+          target_group="$rest"
+          idx=$len
+        else
+          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+            echo "sudo: option requires an argument -- 'g'" >&2
+            show_usage >&2
+            exit 1
+          fi
+          target_group="$1"
+          shift
+        fi
+        ;;
+      D)
+        rest="${flag_chars:idx}"
+        if [[ -n "$rest" ]]; then
+          chdir_path="$rest"
+          idx=$len
+        else
+          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+            echo "sudo: option requires an argument -- 'D'" >&2
+            show_usage >&2
+            exit 1
+          fi
+          chdir_path="$1"
+          shift
+        fi
+        ;;
+      p)
+        rest="${flag_chars:idx}"
+        if [[ -n "$rest" ]]; then
+          idx=$len
+        else
+          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+            echo "sudo: option requires an argument -- 'p'" >&2
+            show_usage >&2
+            exit 1
+          fi
+          shift
+        fi
+        ;;
+      T)
+        rest="${flag_chars:idx}"
+        if [[ -n "$rest" ]]; then
+          timeout_sec="$rest"
+          idx=$len
+        else
+          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+            echo "sudo: option requires an argument -- 'T'" >&2
+            show_usage >&2
+            exit 1
+          fi
+          timeout_sec="$1"
+          shift
+        fi
+        if ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
+          echo "sudo: invalid timeout value '$timeout_sec'" >&2
+          exit 1
+        fi
+        ;;
+      C)
+        echo "sudo: -C/--close-from is not supported by run0 bridge" >&2
+        exit 1
+        ;;
+      R)
+        echo "sudo: -R/--chroot is not supported by run0 bridge" >&2
+        exit 1
+        ;;
+      U)
+        rest="${flag_chars:idx}"
+        if [[ -z "$rest" ]]; then
+          if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
+            echo "sudo: option requires an argument -- 'U'" >&2
+            show_usage >&2
+            exit 1
+          fi
+          shift
+        fi
+        idx=$len
+        ;;
+      *)
+        echo "sudo: invalid option -- '$char'" >&2
+        echo "Try 'sudo --help' for more information." >&2
+        exit 1
+        ;;
+    esac
+  done
+done
+
+if $mode_remove_timestamp; then
+  if [[ $# -ne 0 ]]; then
+    echo "sudo: -K cannot be combined with a command" >&2
+    exit 1
+  fi
+  if $mode_validate || $mode_list || $mode_login || $mode_shell || $mode_reset_timestamp; then
+    echo "sudo: only one of -K, -k, -v, -l, -i, or -s may be specified" >&2
+    exit 1
+  fi
+  exec run0 -K
+fi
+
+# Mutually exclusive mode checks
+mode_count=0
+$mode_login && mode_count=$((mode_count + 1))
+$mode_shell && mode_count=$((mode_count + 1))
+$mode_validate && mode_count=$((mode_count + 1))
+$mode_list && mode_count=$((mode_count + 1))
+if (( mode_count > 1 )); then
+  echo "sudo: only one of -i, -s, -v, or -l may be specified" >&2
+  exit 1
+fi
+
+if $mode_validate && [[ $# -gt 0 ]]; then
+  echo "sudo: -v cannot be combined with a command" >&2
+  exit 1
+fi
+
+if $mode_background && ($mode_validate || $mode_list || $mode_remove_timestamp); then
+  echo "sudo: -b cannot be used with -v, -l, or -K" >&2
+  exit 1
+fi
+
+# Invalidate timestamp (-k) before running command or stand-alone
+if $mode_reset_timestamp; then
+  if [[ $# -eq 0 ]] && ! $mode_login && ! $mode_shell && ! $mode_list && ! $mode_validate; then
+    exec run0 -k
+  else
+    run0 -k || exit $?
+  fi
+fi
+
+# User, group, and directory settings
+if [[ "$target_user" == "#"* ]]; then
+  target_user="${target_user#\#}"
+  if [[ -z "$target_user" ]] || ! [[ "$target_user" =~ ^[0-9]+$ ]]; then
+    echo "sudo: unknown user '#$target_user'" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$target_group" == "#"* ]]; then
+  target_group="${target_group#\#}"
+  if [[ -z "$target_group" ]] || ! [[ "$target_group" =~ ^[0-9]+$ ]]; then
+    echo "sudo: unknown group '#$target_group'" >&2
+    exit 1
+  fi
+fi
+
+# Reject user/group names starting with '-' to prevent run0 option injection
+if [[ -n "$target_user" ]] && [[ "$target_user" == -* ]]; then
+  echo "sudo: unknown user '$target_user'" >&2
+  exit 1
+fi
+if [[ -n "$target_group" ]] && [[ "$target_group" == -* ]]; then
+  echo "sudo: unknown group '$target_group'" >&2
+  exit 1
+fi
+
+if [[ -n "$target_user" ]]; then
+  run0_opts+=("--user=$target_user")
+else
+  target_user="root"
+fi
+
+if [[ -n "$target_group" ]]; then
+  run0_opts+=("--group=$target_group")
+fi
+
+if [[ -n "$chdir_path" ]]; then
+  if [[ "$chdir_path" == -* ]]; then
+    echo "sudo: invalid directory '$chdir_path'" >&2
+    exit 1
+  fi
+  run0_opts+=("--chdir=$chdir_path")
+fi
+
+if [[ -n "$timeout_sec" ]]; then
+  run0_opts+=("--property=RuntimeMaxSec=$timeout_sec")
+fi
+
+if $mode_non_interactive; then
+  run0_opts+=("--no-ask-password")
+fi
+
+# -H: Set home directory
+if $mode_set_home; then
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)" || true
+  if [[ -n "$target_home" ]]; then
+    run0_opts+=("--setenv=HOME=$target_home")
+  fi
+fi
+
+# Unsafe environment variable filter (prevents privilege escalation and dotfile hijacking)
+unsafe_env_regex='^(BASH_.*|_|IFS|PPID|UID|EUID|SHLVL|FUNCNAME|GROUPS|SHELLOPTS|BASHOPTS|ENV|CDPATH|GLOBIGNORE|HISTFILE|HISTCONTROL|HISTSIZE|PROMPT_COMMAND|PS[1-4]|PATH|LD_.*|DYLD_.*|LIBPATH|SHLIB_PATH|_RLD_.*|GCONV_PATH|GLIBC_TUNABLES|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_HOST_CONF|MALLOC_.*|PYTHON.*|PERL.*|RUBY.*|RUBYOPT|RUBYLIB|NODE_.*|LUA_.*|JAVA_.*|_JAVA_.*|PHP_.*|OPENSSL_.*|SSLKEYLOGFILE|SSL_CERT_.*|X509_CERT_.*|CURL_CA_BUNDLE|KRB5_.*|SYSTEMD_.*|SUDO_.*|TERMCAP|TERMINFO|TERMINFO_DIRS|INPUTRC|LOCPATH|NLSPATH|TZDIR|TMPDIR|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|XDG_RUNTIME_DIR|XDG_CONFIG_DIRS|XDG_DATA_DIRS|GIT_.*|PAGER|MANPAGER|EDITOR|VISUAL|KUBECONFIG|ZDOTDIR|XAUTHORITY|DBUS_.*|TEXINPUTS|GS_LIB|FPATH|COMP_.*|READLINE_.*|POSIXLY_CORRECT|PIP_.*|NPM_.*|YARN_.*|CARGO_.*|RUST_.*|DOTNET_.*|CONDA_.*|GOPATH|GOROOT|BROWSER|MAILER|LESSOPEN|LESSCLOSE|LESSCHARSET)$'
+
+if $preserve_all_env; then
+  while IFS='=' read -r var_name _; do
+    if [[ -n "$var_name" ]] && ! [[ "$var_name" =~ $unsafe_env_regex ]]; then
+      if [[ -n "${!var_name+x}" ]]; then
+        run0_opts+=("--setenv=${var_name}=${!var_name}")
+      fi
+    fi
+  done < <(compgen -e)
+elif [[ ${#preserve_env_vars[@]} -gt 0 ]]; then
+  for v in "${preserve_env_vars[@]}"; do
+    if ! [[ "$v" =~ $unsafe_env_regex ]]; then
+      if [[ -n "${!v+x}" ]]; then
+        run0_opts+=("--setenv=${v}=${!v}")
+      fi
+    fi
+  done
+fi
+
+for env_assign in "${custom_env_vars[@]}"; do
+  var_name="${env_assign%%=*}"
+  if ! [[ "$var_name" =~ $unsafe_env_regex ]]; then
+    run0_opts+=("--setenv=$env_assign")
+  else
+    echo "sudo: security restriction: refusing to forward unsafe environment variable '$var_name'" >&2
+  fi
+done
+
+# Standard SUDO variables
+run0_opts+=(
+  "--setenv=SUDO_USER=$(id -un 2>/dev/null || echo "${USER:-root}")"
+  "--setenv=SUDO_UID=$(id -u 2>/dev/null || echo "${UID:-0}")"
+  "--setenv=SUDO_GID=$(id -g 2>/dev/null || echo 0)"
+)
+
+# Secure default PATH (sudo secure_path emulation)
+run0_opts+=("--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+
+# -v: Validate credentials
+if $mode_validate; then
+  exec run0 "${run0_opts[@]}" -- true
+fi
+
+# In background mode, authenticate upfront in the foreground before detaching.
+# Note: If Polkit/run0 credential caching is disabled or very short-lived on the system,
+# this design may result in a double prompt (once for 'true', once for the actual command).
+# This is an unavoidable limitation because run0 cannot prompt for a password in the background.
+if $mode_background; then
+  if [[ -t 0 ]] || ! $mode_non_interactive; then
+    run0 "${run0_opts[@]}" -- true || exit $?
+  fi
+fi
+
+# -l: List privileges
+if $mode_list; then
+  echo "run0 bridge authorization status ($target_user):"
+  echo "  Authorization backend: Polkit"
+  echo "  Authorization action: org.freedesktop.systemd1.manage-units"
+  echo "  Target user: $target_user"
+  echo "  Command policy: delegated to Polkit/systemd-run0"
+  if command -v pkcheck >/dev/null 2>&1; then
+    if pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" >/dev/null 2>&1; then
+      echo "  Polkit status: Authorization available (active session / cached credentials)"
+    elif ! $mode_non_interactive && pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" --allow-user-interaction >/dev/null 2>&1; then
+      echo "  Polkit status: Authorization available (interactive authentication required)"
+    else
+      echo "  Polkit status: Not authorized for queried action"
+    fi
+  else
+    echo "  Polkit status: Active (pkcheck command not available)"
+  fi
+  if [[ $# -gt 0 ]]; then
+    printf -v requested_cmd "%q " "$@"
+    echo "  Requested command: ${requested_cmd% }"
+  fi
+  exit 0
+fi
+
+# Target user login shell
+get_target_shell() {
+  local user="$1"
+  local shell
+  shell="$(getent passwd "$user" 2>/dev/null | cut -d: -f7)" || true
+  if [[ -z "$shell" ]] || [[ ! -x "$shell" ]]; then
+    for candidate in /bin/bash /bin/sh /usr/bin/bash /usr/bin/sh; do
+      if [[ -x "$candidate" ]]; then
+        shell="$candidate"
+        break
+      fi
+    done
+  fi
+  echo "${shell:-/bin/sh}"
+}
+
+# Final execution helper
+run_final() {
+  if $mode_background; then
+    run0 "${run0_opts[@]}" -- "$@" < /dev/null &
+    exit 0
+  else
+    exec run0 "${run0_opts[@]}" -- "$@"
+  fi
+}
+
+# -i: Login shell
+if $mode_login; then
+  target_shell="$(get_target_shell "$target_user")"
+  if [[ $# -eq 0 ]]; then
+    run0_opts+=("--setenv=SUDO_COMMAND=$target_shell -i")
+    run_final "$target_shell" -l
+  else
+    printf -v sudo_cmd_str "%q " "$@"
+    run0_opts+=("--setenv=SUDO_COMMAND=${sudo_cmd_str% }")
+    if [[ $# -eq 1 ]]; then
+      cmd_args=("$target_shell" -l -c "$1")
+    else
+      cmd_args=("$target_shell" -l -c "${sudo_cmd_str% }")
+    fi
+    run_final "${cmd_args[@]}"
+  fi
+fi
+
+# -s: Shell
+if $mode_shell; then
+  shell_to_run="${SHELL:-}"
+  valid_shell=false
+  if [[ -n "$shell_to_run" ]] && [[ "$shell_to_run" == /* ]] && [[ -x "$shell_to_run" ]]; then
+    if [[ -r /etc/shells ]] && grep -Fxq "$shell_to_run" /etc/shells 2>/dev/null; then
+      valid_shell=true
+    fi
+  fi
+  if ! $valid_shell; then
+    shell_to_run="$(get_target_shell "$target_user")"
+  fi
+  if [[ $# -eq 0 ]]; then
+    run0_opts+=("--setenv=SUDO_COMMAND=$shell_to_run -s")
+    run_final "$shell_to_run"
+  else
+    printf -v sudo_cmd_str "%q " "$@"
+    run0_opts+=("--setenv=SUDO_COMMAND=${sudo_cmd_str% }")
+    if [[ $# -eq 1 ]]; then
+      cmd_args=("$shell_to_run" -c "$1")
+    else
+      cmd_args=("$shell_to_run" -c "${sudo_cmd_str% }")
+    fi
+    run_final "${cmd_args[@]}"
+  fi
+fi
+
+# No command specified
+if [[ $# -eq 0 ]]; then
+  show_usage >&2
+  exit 1
+fi
+
+# Command execution
+final_cmd=("$@")
+
+printf -v sudo_cmd_str "%q " "${final_cmd[@]}"
+run0_opts+=("--setenv=SUDO_COMMAND=${sudo_cmd_str% }")
+
+run_final "${final_cmd[@]}"
