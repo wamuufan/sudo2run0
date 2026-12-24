@@ -47,6 +47,7 @@ mode_validate=false
 mode_list=false
 mode_set_home=false
 mode_stdin=false
+interactive_shell=false
 mode_reset_timestamp=false
 mode_remove_timestamp=false
 preserve_all_env=false
@@ -823,10 +824,46 @@ quote_for_shell() {
   printf '%s' "${quoted//\\\$/\$}"
 }
 
+# systemd counts death by SIGINT, SIGTERM, SIGHUP and SIGPIPE as a clean exit, so
+# run0 would return 0 for a command stopped with Ctrl-C. This small parent shell
+# turns the signal into the usual 128+n exit status. The traps are not inherited
+# by the command. HUP is left alone: on hangup the shell must die, so that the
+# command goes down with the terminal.
+# shellcheck disable=SC2016
+signal_status_wrapper='trap : INT QUIT TERM; "$@"; exit $?'
+
+# With redirected stdio there is no terminal between run0 and the command: when
+# run0 is stopped (Ctrl-C in a pipeline, timeout), the command would keep running.
+# Watch the run0 process and pass the interruption on. $1: tail, $2: run0 PID
+# shellcheck disable=SC2016
+watched_wrapper='("$1" --pid="$2" -f /dev/null; kill -INT 0) </dev/null >/dev/null 2>&1 &
+shift 2; '"$signal_status_wrapper"
+
 # Final execution helper
 run_final() {
+  local command_path description tail_bin
+  # Resolve here: run0 only sees the wrapper, and an absolute path also keeps the
+  # wrapper from picking a shell builtin of the same name.
+  if [[ "$1" != */* ]]; then
+    if ! command_path="$(type -P -- "$1")"; then
+      echo "sudo: $1: command not found" >&2
+      exit 1
+    fi
+    set -- "$command_path" "${@:2}"
+  fi
+  printf -v description "%q " "$@"
+  run0_opts+=("--description=[sudo] ${description:0:200}")
   if [[ ${#env_prefix[@]} -gt 0 ]]; then
-    set -- env "${env_prefix[@]}" "$@"
+    set -- /usr/bin/env "${env_prefix[@]}" "$@"
+  fi
+  # Interactive shells handle signals themselves
+  if ! $interactive_shell; then
+    # run0 replaces this script and keeps its PID, except with -b
+    if ! $mode_background && ! [[ -t 0 && -t 1 && -t 2 ]] && tail_bin="$(type -P tail)"; then
+      set -- /bin/sh -c "$watched_wrapper" sudo "$tail_bin" "$$" "$@"
+    else
+      set -- /bin/sh -c "$signal_status_wrapper" sudo "$@"
+    fi
   fi
   if $mode_background; then
     run_background "$@"
@@ -840,6 +877,7 @@ if $mode_login; then
   target_shell="$(get_target_shell "$target_user")"
   if [[ $# -eq 0 ]]; then
     set_sudo_command "$target_shell -i"
+    interactive_shell=true
     run_final "$target_shell" -l
   else
     printf -v sudo_cmd_str "%q " "$@"
@@ -867,6 +905,7 @@ if $mode_shell; then
   fi
   if [[ $# -eq 0 ]]; then
     set_sudo_command "$shell_to_run -s"
+    interactive_shell=true
     run_final "$shell_to_run"
   else
     printf -v sudo_cmd_str "%q " "$@"
