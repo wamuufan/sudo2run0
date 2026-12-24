@@ -2,6 +2,11 @@
 # sudo compatibility bridge for run0
 set -eo pipefail
 
+# sudo secure_path emulation. run0 resolves the command name with the caller's
+# PATH, so it has to be replaced here too, not only in the target environment.
+secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="$secure_path"
+
 # Disable terminal background tint (unless requested otherwise via SUDO_BRIDGE_KEEP_TINT=1)
 if [[ "${SUDO_BRIDGE_KEEP_TINT:-0}" != "1" ]]; then
   run0_opts=("--background=")
@@ -41,6 +46,7 @@ mode_non_interactive=false
 mode_validate=false
 mode_list=false
 mode_set_home=false
+mode_stdin=false
 mode_reset_timestamp=false
 mode_remove_timestamp=false
 preserve_all_env=false
@@ -53,7 +59,7 @@ show_usage() {
 usage: sudo -h | -K | -k | -V
 usage: sudo -v [-ABkNnS] [-g group] [-h host] [-p prompt] [-u user]
 usage: sudo -l [-ABkNnS] [-g group] [-h host] [-p prompt] [-U user] [-u user] [command [arg ...]]
-usage: sudo [-ABbEHnPS] [-C num] [-D directory] [-g group] [-h host] [-p prompt]
+usage: sudo [-ABbEHkNnPS] [-C num] [-D directory] [-g group] [-h host] [-p prompt]
             [-R directory] [-T timeout] [-u user] [VAR=value ...] [-i | -s]
             [command [arg ...]]
 EOF
@@ -75,15 +81,16 @@ Options:
   -h, --help                    display this help message and exit
   -H, --set-home                set HOME variable to target user's home directory
   -i, --login                   run login shell as the target user
-  -k, --reset-timestamp         invalidate user's cached credentials (delegated to run0 -k)
-  -K, --remove-timestamp        remove user's cached credentials entirely (delegated to run0 -K)
+  -k, --reset-timestamp         invalidate cached credentials (run0 -k; whole session before systemd 262)
+  -K, --remove-timestamp        remove all cached credentials of the session (run0 -K or pkcheck)
   -l, --list                    list user's polkit authorization status (approximation of sudo -l)
   -n, --non-interactive         non-interactive mode, no prompts are used
+  -N, --no-update               do not update cached credentials (accepted for compatibility)
   -P, --preserve-groups         preserve group vector instead of setting to target's (accepted for compatibility)
   -p, --prompt=prompt           use the specified password prompt (handled by polkit; accepted for compatibility)
   -R, --chroot=directory        change the root directory (not supported by run0 bridge)
   -s, --shell                   run shell as the target user
-  -S, --stdin                   read password from standard input (accepted for compatibility)
+  -S, --stdin                   discard the password line on standard input (polkit asks instead)
   -T, --command-timeout=sec     terminate command after the specified time limit
   -u, --user=user               run command as the specified user name or ID (default: root)
   -U, --other-user=user         in list mode, display privileges for user (accepted for compatibility)
@@ -294,7 +301,11 @@ while [[ $# -gt 0 ]]; do
         fi
         shift 2
         ;;
-      --askpass|--stdin|--bell|--preserve-groups)
+      --stdin)
+        mode_stdin=true
+        shift
+        ;;
+      --askpass|--bell|--preserve-groups|--no-update)
         shift
         ;;
       *)
@@ -404,7 +415,10 @@ while [[ $# -gt 0 ]]; do
       H)
         mode_set_home=true
         ;;
-      A|B|S|P)
+      S)
+        mode_stdin=true
+        ;;
+      A|B|P|N)
         ;;
       u)
         rest="${flag_chars:idx}"
@@ -512,6 +526,21 @@ while [[ $# -gt 0 ]]; do
   done
 done
 
+# run0 has -k/-K since systemd 262
+run0_has_timestamp_options() {
+  local version=""
+  read -r _ version _ < <(run0 --version 2>/dev/null) || true
+  [[ "$version" =~ ^([0-9]+) ]] && (( BASH_REMATCH[1] >= 262 ))
+}
+
+# Older run0: polkit can only drop all temporary authorizations of the session
+revoke_session_authorizations() {
+  if ! pkcheck --revoke-temp >/dev/null 2>&1; then
+    echo "sudo: unable to revoke cached credentials (needs systemd 262 or a login session with pkcheck)" >&2
+    return 1
+  fi
+}
+
 if $mode_remove_timestamp; then
   if [[ $# -ne 0 ]]; then
     echo "sudo: -K cannot be combined with a command" >&2
@@ -521,7 +550,11 @@ if $mode_remove_timestamp; then
     echo "sudo: only one of -K, -k, -v, -l, -i, or -s may be specified" >&2
     exit 1
   fi
-  exec run0 -K
+  if run0_has_timestamp_options; then
+    exec run0 -K
+  fi
+  revoke_session_authorizations || exit 1
+  exit 0
 fi
 
 # Mutually exclusive mode checks
@@ -547,10 +580,19 @@ fi
 
 # Invalidate timestamp (-k) before running command or stand-alone
 if $mode_reset_timestamp; then
-  if [[ $# -eq 0 ]] && ! $mode_login && ! $mode_shell && ! $mode_list && ! $mode_validate; then
+  if ! run0_has_timestamp_options; then
+    revoke_session_authorizations || exit 1
+    if [[ $# -eq 0 ]] && ! $mode_login && ! $mode_shell && ! $mode_list && ! $mode_validate; then
+      exit 0
+    fi
+  elif $mode_list; then
+    run0 -k || exit $?
+  elif [[ $# -eq 0 ]] && ! $mode_login && ! $mode_shell && ! $mode_validate; then
     exec run0 -k
   else
-    run0 -k || exit $?
+    # Same run0 process for both steps: polkit ties the cached authorization to
+    # the parent process, so a separate "run0 -k" from here would not match it.
+    run0_opts+=("-k")
   fi
 fi
 
@@ -583,6 +625,10 @@ fi
 
 if [[ -n "$target_user" ]]; then
   run0_opts+=("--user=$target_user")
+elif [[ -n "$target_group" ]]; then
+  # Like sudo: -g without -u keeps the invoking user and only changes the group
+  target_user="$(id -un 2>/dev/null || id -u)"
+  run0_opts+=("--user=$target_user")
 else
   target_user="root"
 fi
@@ -597,6 +643,20 @@ if [[ -n "$chdir_path" ]]; then
     exit 1
   fi
   run0_opts+=("--chdir=$chdir_path")
+else
+  # sudo stays in the current directory (-i: target's home), while run0 --user
+  # moves to the target's home. The "-" prefix keeps the command running if the
+  # target user cannot enter the directory. --chdir=/ stops run0 from sending its
+  # own default, which would override the property (needs systemd 258+; older
+  # versions fall back to the run0 default).
+  if $mode_login; then
+    work_dir="~"
+  else
+    work_dir="$(pwd -P 2>/dev/null)" || work_dir=""
+  fi
+  if [[ -n "$work_dir" ]]; then
+    run0_opts+=("--chdir=/" "--property=WorkingDirectory=-$work_dir")
+  fi
 fi
 
 if [[ -n "$timeout_sec" ]]; then
@@ -615,7 +675,8 @@ if $mode_set_home; then
   fi
 fi
 
-# Unsafe environment variable filter (prevents privilege escalation and dotfile hijacking)
+# Variables that -E does not carry over (prevents privilege escalation and dotfile hijacking).
+# Variables named explicitly (VAR=value, --preserve-env=list) are always forwarded.
 unsafe_env_regex='^(BASH_.*|_|IFS|PPID|UID|EUID|SHLVL|FUNCNAME|GROUPS|SHELLOPTS|BASHOPTS|ENV|CDPATH|GLOBIGNORE|HISTFILE|HISTCONTROL|HISTSIZE|PROMPT_COMMAND|PS[1-4]|PATH|LD_.*|DYLD_.*|LIBPATH|SHLIB_PATH|_RLD_.*|GCONV_PATH|GLIBC_TUNABLES|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_HOST_CONF|MALLOC_.*|PYTHON.*|PERL.*|RUBY.*|RUBYOPT|RUBYLIB|NODE_.*|LUA_.*|JAVA_.*|_JAVA_.*|PHP_.*|OPENSSL_.*|SSLKEYLOGFILE|SSL_CERT_.*|X509_CERT_.*|CURL_CA_BUNDLE|KRB5_.*|SYSTEMD_.*|SUDO_.*|TERMCAP|TERMINFO|TERMINFO_DIRS|INPUTRC|LOCPATH|NLSPATH|TZDIR|TMPDIR|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|XDG_RUNTIME_DIR|XDG_CONFIG_DIRS|XDG_DATA_DIRS|GIT_.*|PAGER|MANPAGER|EDITOR|VISUAL|KUBECONFIG|ZDOTDIR|XAUTHORITY|DBUS_.*|TEXINPUTS|GS_LIB|FPATH|COMP_.*|READLINE_.*|POSIXLY_CORRECT|PIP_.*|NPM_.*|YARN_.*|CARGO_.*|RUST_.*|DOTNET_.*|CONDA_.*|GOPATH|GOROOT|BROWSER|MAILER|LESSOPEN|LESSCLOSE|LESSCHARSET)$'
 
 if $preserve_all_env; then
@@ -626,24 +687,40 @@ if $preserve_all_env; then
       fi
     fi
   done < <(compgen -e)
-elif [[ ${#preserve_env_vars[@]} -gt 0 ]]; then
+fi
+
+# systemd sets these itself, after --setenv. When one is requested explicitly it
+# is applied through env(1), right before the command.
+env_prefix=()
+add_explicit_env() {
+  case "${1%%=*}" in
+    HOME|USER|LOGNAME|SHELL|XDG_RUNTIME_DIR) env_prefix+=("$1") ;;
+    *) run0_opts+=("--setenv=$1") ;;
+  esac
+}
+
+if [[ ${#preserve_env_vars[@]} -gt 0 ]]; then
   for v in "${preserve_env_vars[@]}"; do
-    if ! [[ "$v" =~ $unsafe_env_regex ]]; then
-      if [[ -n "${!v+x}" ]]; then
-        run0_opts+=("--setenv=${v}=${!v}")
-      fi
+    if [[ -n "${!v+x}" ]]; then
+      add_explicit_env "${v}=${!v}"
     fi
   done
 fi
 
-for env_assign in "${custom_env_vars[@]}"; do
-  var_name="${env_assign%%=*}"
-  if ! [[ "$var_name" =~ $unsafe_env_regex ]]; then
-    run0_opts+=("--setenv=$env_assign")
-  else
-    echo "sudo: security restriction: refusing to forward unsafe environment variable '$var_name'" >&2
+# Let root open windows in the caller's graphical session: root's home has no X
+# cookie, and a relative WAYLAND_DISPLAY needs the caller's XDG_RUNTIME_DIR.
+# Other target users cannot read these files, so nothing is passed for them.
+if [[ "$target_user" == "root" || "$target_user" == "0" ]]; then
+  if [[ -n "${DISPLAY:-}" ]]; then
+    x_cookie="${XAUTHORITY:-${HOME:-}/.Xauthority}"
+    if [[ -r "$x_cookie" ]]; then
+      run0_opts+=("--setenv=XAUTHORITY=$x_cookie")
+    fi
   fi
-done
+  if [[ -n "${WAYLAND_DISPLAY:-}" && "$WAYLAND_DISPLAY" != /* && -S "${XDG_RUNTIME_DIR:-}/$WAYLAND_DISPLAY" ]]; then
+    run0_opts+=("--setenv=WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY")
+  fi
+fi
 
 # Standard SUDO variables
 run0_opts+=(
@@ -653,25 +730,28 @@ run0_opts+=(
 )
 
 # Secure default PATH (sudo secure_path emulation)
-run0_opts+=("--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+run0_opts+=("--setenv=PATH=$secure_path")
+
+# VAR=value from the command line comes last, so it wins (also for PATH)
+for env_assign in "${custom_env_vars[@]}"; do
+  add_explicit_env "$env_assign"
+done
+
+# -S: run0 cannot take a password from stdin. Drop the password line so that it
+# never reaches the command as input. As in sudo, -n means no password is read.
+if $mode_stdin && ! $mode_non_interactive && ! $mode_list && [[ ! -t 0 ]]; then
+  echo "sudo: -S: ignoring the password on standard input, polkit will ask if needed" >&2
+  IFS= read -r _ 2>/dev/null || true
+fi
 
 # -v: Validate credentials
 if $mode_validate; then
   exec run0 "${run0_opts[@]}" -- true
 fi
 
-# In background mode, authenticate upfront in the foreground before detaching.
-# Note: If Polkit/run0 credential caching is disabled or very short-lived on the system,
-# this design may result in a double prompt (once for 'true', once for the actual command).
-# This is an unavoidable limitation because run0 cannot prompt for a password in the background.
-if $mode_background; then
-  if [[ -t 0 ]] || ! $mode_non_interactive; then
-    run0 "${run0_opts[@]}" -- true || exit $?
-  fi
-fi
-
 # -l: List privileges
 if $mode_list; then
+  list_status=1
   echo "run0 bridge authorization status ($target_user):"
   echo "  Authorization backend: Polkit"
   echo "  Authorization action: org.freedesktop.systemd1.manage-units"
@@ -679,20 +759,22 @@ if $mode_list; then
   echo "  Command policy: delegated to Polkit/systemd-run0"
   if command -v pkcheck >/dev/null 2>&1; then
     if pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" >/dev/null 2>&1; then
+      list_status=0
       echo "  Polkit status: Authorization available (active session / cached credentials)"
     elif ! $mode_non_interactive && pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" --allow-user-interaction >/dev/null 2>&1; then
+      list_status=0
       echo "  Polkit status: Authorization available (interactive authentication required)"
     else
       echo "  Polkit status: Not authorized for queried action"
     fi
   else
-    echo "  Polkit status: Active (pkcheck command not available)"
+    echo "  Polkit status: Unknown (pkcheck command not available)"
   fi
   if [[ $# -gt 0 ]]; then
     printf -v requested_cmd "%q " "$@"
     echo "  Requested command: ${requested_cmd% }"
   fi
-  exit 0
+  exit "$list_status"
 fi
 
 # Target user login shell
@@ -711,11 +793,43 @@ get_target_shell() {
   echo "${shell:-/bin/sh}"
 }
 
+# SUDO_COMMAND is informational. Cap it like sudo does (4096), because a single
+# argument over 128 KiB would make the exec of run0 fail.
+set_sudo_command() {
+  run0_opts+=("--setenv=SUDO_COMMAND=${1:0:4096}")
+}
+
+# -b: one run0 for both the authentication and the command. This script stays in
+# the foreground until the unit starts; ExecStartPre then signals it to leave. If
+# authentication fails, run0 ends first and its exit status is returned.
+run_background() {
+  local kill_bin
+  kill_bin="$(type -P kill)" || { echo "sudo: -b needs the kill program" >&2; exit 1; }
+  trap 'exit 0' USR1
+  run0_opts+=("--property=ExecStartPre=-+$kill_bin -USR1 $$")
+  run0 "${run0_opts[@]}" -- "$@" < /dev/null &
+  # Ctrl-C at the password prompt: background children ignore SIGINT
+  trap 'kill "$!" 2>/dev/null; exit 130' INT
+  wait "$!" || exit $?
+  exit 0
+}
+
+# Quote arguments for "shell -c". Like sudo, leave "$" active so that
+# sudo -i echo '$HOME' expands in the target shell.
+quote_for_shell() {
+  local quoted
+  printf -v quoted "%q " "$@"
+  quoted="${quoted% }"
+  printf '%s' "${quoted//\\\$/\$}"
+}
+
 # Final execution helper
 run_final() {
+  if [[ ${#env_prefix[@]} -gt 0 ]]; then
+    set -- env "${env_prefix[@]}" "$@"
+  fi
   if $mode_background; then
-    run0 "${run0_opts[@]}" -- "$@" < /dev/null &
-    exit 0
+    run_background "$@"
   else
     exec run0 "${run0_opts[@]}" -- "$@"
   fi
@@ -725,15 +839,15 @@ run_final() {
 if $mode_login; then
   target_shell="$(get_target_shell "$target_user")"
   if [[ $# -eq 0 ]]; then
-    run0_opts+=("--setenv=SUDO_COMMAND=$target_shell -i")
+    set_sudo_command "$target_shell -i"
     run_final "$target_shell" -l
   else
     printf -v sudo_cmd_str "%q " "$@"
-    run0_opts+=("--setenv=SUDO_COMMAND=${sudo_cmd_str% }")
+    set_sudo_command "${sudo_cmd_str% }"
     if [[ $# -eq 1 ]]; then
       cmd_args=("$target_shell" -l -c "$1")
     else
-      cmd_args=("$target_shell" -l -c "${sudo_cmd_str% }")
+      cmd_args=("$target_shell" -l -c "$(quote_for_shell "$@")")
     fi
     run_final "${cmd_args[@]}"
   fi
@@ -752,15 +866,15 @@ if $mode_shell; then
     shell_to_run="$(get_target_shell "$target_user")"
   fi
   if [[ $# -eq 0 ]]; then
-    run0_opts+=("--setenv=SUDO_COMMAND=$shell_to_run -s")
+    set_sudo_command "$shell_to_run -s"
     run_final "$shell_to_run"
   else
     printf -v sudo_cmd_str "%q " "$@"
-    run0_opts+=("--setenv=SUDO_COMMAND=${sudo_cmd_str% }")
+    set_sudo_command "${sudo_cmd_str% }"
     if [[ $# -eq 1 ]]; then
       cmd_args=("$shell_to_run" -c "$1")
     else
-      cmd_args=("$shell_to_run" -c "${sudo_cmd_str% }")
+      cmd_args=("$shell_to_run" -c "$(quote_for_shell "$@")")
     fi
     run_final "${cmd_args[@]}"
   fi
@@ -776,6 +890,6 @@ fi
 final_cmd=("$@")
 
 printf -v sudo_cmd_str "%q " "${final_cmd[@]}"
-run0_opts+=("--setenv=SUDO_COMMAND=${sudo_cmd_str% }")
+set_sudo_command "${sudo_cmd_str% }"
 
 run_final "${final_cmd[@]}"
