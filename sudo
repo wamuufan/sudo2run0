@@ -1,6 +1,23 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # sudo compatibility bridge for run0
+#
+# -p: ignore functions, BASH_ENV and shell options from the caller's environment,
+# so that an exported function cannot replace run0, id or getent in here.
 set -eo pipefail
+set +o posix
+
+# A sudoedit link must never run the file that it was asked to edit
+if [[ "${0##*/}" == "sudoedit" ]]; then
+  echo "sudoedit: editing files is not supported by this run0 bridge" >&2
+  exit 1
+fi
+
+# The caller's environment, saved before variables of this script can replace
+# entries that have the same name.
+declare -A caller_env=()
+while IFS= read -r sudo_bridge_name; do
+  caller_env[$sudo_bridge_name]="${!sudo_bridge_name}"
+done < <(compgen -e)
 
 # sudo secure_path emulation. run0 resolves the command name with the caller's
 # PATH, so it has to be replaced here too, not only in the target environment.
@@ -12,6 +29,33 @@ if [[ "${SUDO_BRIDGE_KEEP_TINT:-0}" != "1" ]]; then
   run0_opts=("--background=")
 else
   run0_opts=()
+fi
+
+# Names of the caller's variables to forward (see build_env_opts)
+forward_names=()
+
+# Values that may be forwarded without being asked for by name
+is_forwardable() {
+  local value="${caller_env[$1]}"
+  case "$1" in
+    # Like sudo's env_check: these must not point to files
+    LANG|LANGUAGE|LINGUAS|LC_*|TERM|COLORTERM)
+      [[ "$value" != *[/%]* ]] || return 1
+      ;;
+    TZ)
+      [[ "$value" != [/:]* && "$value" != *..* ]] || return 1
+      ;;
+  esac
+  # systemd refuses invalid UTF-8, and one bad variable would stop the command
+  local LC_ALL=C
+  if [[ "$value" == *[![:print:][:cntrl:]]* ]]; then
+    printf '%s' "$value" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || return 1
+  fi
+}
+
+# run0 copies TERM on its own
+if [[ -n "${caller_env[TERM]:-}" ]] && ! is_forwardable TERM; then
+  unset TERM
 fi
 
 # Forward safe GUI, display, and locale environment variables
@@ -30,11 +74,14 @@ gui_desktop_vars=(
 )
 
 for var in "${gui_desktop_vars[@]}"; do
-  if [[ -n "${!var:-}" ]]; then
-    run0_opts+=("--setenv=${var}=${!var}")
+  if [[ -n "${caller_env[$var]:-}" ]] && is_forwardable "$var"; then
+    forward_names+=("$var")
   fi
 done
 
+caller_name="$(id -un 2>/dev/null)" || caller_name="$UID"
+host_name=""
+other_user=""
 target_user=""
 target_group=""
 chdir_path=""
@@ -45,7 +92,6 @@ mode_background=false
 mode_non_interactive=false
 mode_validate=false
 mode_list=false
-mode_set_home=false
 mode_stdin=false
 interactive_shell=false
 mode_reset_timestamp=false
@@ -76,11 +122,12 @@ Options:
   -B, --bell                    ring bell when prompting (accepted for compatibility)
   -C, --close-from=num          close all file descriptors >= num (not supported by run0 bridge)
   -D, --chdir=directory         change the working directory before running command
-  -E, --preserve-env            preserve safe user environment variables
+  -E, --preserve-env            preserve safe user environment variables (no secrets, see below)
       --preserve-env=list       preserve only specified environment variables
   -g, --group=group             run command as the specified group name or ID
   -h, --help                    display this help message and exit
-  -H, --set-home                set HOME variable to target user's home directory
+  -h, --host=host               only the local host is accepted
+  -H, --set-home                set HOME to the target user's home directory (always the case)
   -i, --login                   run login shell as the target user
   -k, --reset-timestamp         invalidate cached credentials (run0 -k; whole session before systemd 262)
   -K, --remove-timestamp        remove all cached credentials of the session (run0 -K or pkcheck)
@@ -94,18 +141,32 @@ Options:
   -S, --stdin                   discard the password line on standard input (polkit asks instead)
   -T, --command-timeout=sec     terminate command after the specified time limit
   -u, --user=user               run command as the specified user name or ID (default: root)
-  -U, --other-user=user         in list mode, display privileges for user (accepted for compatibility)
+  -U, --other-user=user         in list mode, only the invoking user is accepted
   -v, --validate                update user's cached credentials and exit
   -V, --version                 display version information and exit
   --                            stop processing command line arguments
+
+systemd shows the environment of a running unit to every local user. -E therefore
+skips variables that look like secrets; naming them in --preserve-env=list or as
+VAR=value forwards them anyway.
 EOF
 }
 
 show_version() {
   cat << 'EOF'
-Sudo compatibility bridge 1.5
+Sudo compatibility bridge 1.6
 Backend: systemd-run0
 EOF
+}
+
+# Accepts "90", "1.5m" and sudo's combined form "1h30m", but not zero, which
+# systemd would take as "no limit".
+set_timeout() {
+  if ! [[ "$1" =~ ^([0-9]+([.][0-9]{1,3})?[smhd]?|([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s?)?)$ && "$1" == *[1-9]* ]]; then
+    echo "sudo: invalid timeout value '$1'" >&2
+    exit 1
+  fi
+  timeout_sec="$1"
 }
 
 # Argument parser
@@ -167,10 +228,6 @@ while [[ $# -gt 0 ]]; do
         ;;
       --list)
         mode_list=true
-        shift
-        ;;
-      --set-home)
-        mode_set_home=true
         shift
         ;;
       --remove-timestamp)
@@ -250,11 +307,7 @@ while [[ $# -gt 0 ]]; do
         shift 2
         ;;
       --command-timeout=*)
-        timeout_sec="${arg#*=}"
-        if [[ -z "$timeout_sec" ]] || ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
-          echo "sudo: invalid timeout value '$timeout_sec'" >&2
-          exit 1
-        fi
+        set_timeout "${arg#*=}"
         shift
         ;;
       --command-timeout)
@@ -262,11 +315,7 @@ while [[ $# -gt 0 ]]; do
           echo "sudo: option '--command-timeout' requires an argument" >&2
           exit 1
         fi
-        timeout_sec="$2"
-        if ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
-          echo "sudo: invalid timeout value '$timeout_sec'" >&2
-          exit 1
-        fi
+        set_timeout "$2"
         shift 2
         ;;
       --chroot=*|--chroot)
@@ -293,6 +342,10 @@ while [[ $# -gt 0 ]]; do
           echo "sudo: option '$opt_name' requires an argument" >&2
           exit 1
         fi
+        case "$arg" in
+          --host=*) host_name="${arg#*=}" ;;
+          *) other_user="${arg#*=}" ;;
+        esac
         shift
         ;;
       --host|--other-user)
@@ -300,13 +353,17 @@ while [[ $# -gt 0 ]]; do
           echo "sudo: option '$arg' requires an argument" >&2
           exit 1
         fi
+        case "$arg" in
+          --host) host_name="$2" ;;
+          *) other_user="$2" ;;
+        esac
         shift 2
         ;;
       --stdin)
         mode_stdin=true
         shift
         ;;
-      --askpass|--bell|--preserve-groups|--no-update)
+      --askpass|--bell|--preserve-groups|--no-update|--set-home)
         shift
         ;;
       *)
@@ -321,6 +378,13 @@ while [[ $# -gt 0 ]]; do
   # Short options and clusters (-EHi etc.)
   flag_chars="${arg:1}"
   shift
+
+  # Like sudo: a lone -h followed by a non-option is a host name, not help
+  if [[ "$flag_chars" == "h" && $# -gt 0 && -n "$1" && "$1" != -* ]]; then
+    host_name="$1"
+    shift
+    continue
+  fi
 
   if [[ "$flag_chars" =~ ^u=(.*)$ ]]; then
     target_user="${BASH_REMATCH[1]}"
@@ -347,11 +411,7 @@ while [[ $# -gt 0 ]]; do
     fi
     continue
   elif [[ "$flag_chars" =~ ^T=(.*)$ ]]; then
-    timeout_sec="${BASH_REMATCH[1]}"
-    if [[ -z "$timeout_sec" ]] || ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
-      echo "sudo: invalid timeout value '$timeout_sec'" >&2
-      exit 1
-    fi
+    set_timeout "${BASH_REMATCH[1]}"
     continue
   elif [[ "$flag_chars" =~ ^p= ]]; then
     continue
@@ -364,6 +424,7 @@ while [[ $# -gt 0 ]]; do
       show_usage >&2
       exit 1
     fi
+    other_user="${BASH_REMATCH[1]}"
     continue
   fi
 
@@ -413,13 +474,10 @@ while [[ $# -gt 0 ]]; do
       E)
         preserve_all_env=true
         ;;
-      H)
-        mode_set_home=true
-        ;;
       S)
         mode_stdin=true
         ;;
-      A|B|P|N)
+      A|B|H|P|N)
         ;;
       u)
         rest="${flag_chars:idx}"
@@ -482,7 +540,7 @@ while [[ $# -gt 0 ]]; do
       T)
         rest="${flag_chars:idx}"
         if [[ -n "$rest" ]]; then
-          timeout_sec="$rest"
+          set_timeout "$rest"
           idx=$len
         else
           if [[ $# -eq 0 ]] || [[ -z "$1" ]]; then
@@ -490,12 +548,8 @@ while [[ $# -gt 0 ]]; do
             show_usage >&2
             exit 1
           fi
-          timeout_sec="$1"
+          set_timeout "$1"
           shift
-        fi
-        if ! [[ "$timeout_sec" =~ ^[0-9]+([.][0-9]+)?([smhd])?$ ]] || [[ "$timeout_sec" =~ ^0+(\.0+)?([smhd])?$ ]]; then
-          echo "sudo: invalid timeout value '$timeout_sec'" >&2
-          exit 1
         fi
         ;;
       C)
@@ -514,8 +568,10 @@ while [[ $# -gt 0 ]]; do
             show_usage >&2
             exit 1
           fi
+          rest="$1"
           shift
         fi
+        other_user="$rest"
         idx=$len
         ;;
       *)
@@ -527,7 +583,33 @@ while [[ $# -gt 0 ]]; do
   done
 done
 
-# run0 has -k/-K since systemd 262
+if ! type -P run0 >/dev/null; then
+  echo "sudo: run0 not found (needs systemd 256 or later)" >&2
+  exit 1
+fi
+
+# Never run on this machine what was meant for another one
+if [[ -n "$host_name" && "$host_name" != "localhost" ]]; then
+  local_host="$(uname -n)"
+  if [[ "$host_name" != "$local_host" && "$host_name" != "${local_host%%.*}" ]]; then
+    echo "sudo: remote host '$host_name' is not supported by this run0 bridge" >&2
+    exit 1
+  fi
+fi
+
+# Polkit answers only for the invoking user; do not present that as someone else's
+if [[ -n "$other_user" ]]; then
+  if ! $mode_list; then
+    echo "sudo: the -U option may only be used with the -l option" >&2
+    exit 1
+  fi
+  if [[ "$other_user" != "$caller_name" && "$other_user" != "#$UID" ]]; then
+    echo "sudo: listing the privileges of '$other_user' is not supported by this run0 bridge" >&2
+    exit 1
+  fi
+fi
+
+# run0 has -k/-K/-v since systemd 262
 run0_has_timestamp_options() {
   local version=""
   read -r _ version _ < <(run0 --version 2>/dev/null) || true
@@ -547,8 +629,8 @@ if $mode_remove_timestamp; then
     echo "sudo: -K cannot be combined with a command" >&2
     exit 1
   fi
-  if $mode_validate || $mode_list || $mode_login || $mode_shell || $mode_reset_timestamp; then
-    echo "sudo: only one of -K, -k, -v, -l, -i, or -s may be specified" >&2
+  if $mode_validate || $mode_list || $mode_login || $mode_shell || $mode_reset_timestamp || $mode_background; then
+    echo "sudo: -K cannot be combined with -k, -v, -l, -i, -s, or -b" >&2
     exit 1
   fi
   if run0_has_timestamp_options; then
@@ -574,8 +656,8 @@ if $mode_validate && [[ $# -gt 0 ]]; then
   exit 1
 fi
 
-if $mode_background && ($mode_validate || $mode_list || $mode_remove_timestamp); then
-  echo "sudo: -b cannot be used with -v, -l, or -K" >&2
+if $mode_background && { $mode_validate || $mode_list; }; then
+  echo "sudo: -b cannot be used with -v or -l" >&2
   exit 1
 fi
 
@@ -624,39 +706,56 @@ if [[ -n "$target_group" ]] && [[ "$target_group" == -* ]]; then
   exit 1
 fi
 
+# Resolve to names: unknown ones fail before authentication, and the checks for
+# root below also see "#0".
 if [[ -n "$target_user" ]]; then
+  if ! user_entry="$(getent passwd "$target_user")"; then
+    echo "sudo: unknown user '$target_user'" >&2
+    exit 1
+  fi
+  target_user="${user_entry%%:*}"
   run0_opts+=("--user=$target_user")
 elif [[ -n "$target_group" ]]; then
   # Like sudo: -g without -u keeps the invoking user and only changes the group
-  target_user="$(id -un 2>/dev/null || id -u)"
+  target_user="$caller_name"
   run0_opts+=("--user=$target_user")
 else
   target_user="root"
 fi
 
 if [[ -n "$target_group" ]]; then
+  if ! group_entry="$(getent group "$target_group")"; then
+    echo "sudo: unknown group '$target_group'" >&2
+    exit 1
+  fi
+  target_group="${group_entry%%:*}"
   run0_opts+=("--group=$target_group")
 fi
 
+# Directory for setup_wrapper to enter
+expected_dir=""
 if [[ -n "$chdir_path" ]]; then
   if [[ "$chdir_path" == -* ]]; then
     echo "sudo: invalid directory '$chdir_path'" >&2
     exit 1
   fi
   run0_opts+=("--chdir=$chdir_path")
-else
+elif ! $mode_validate && ! $mode_list; then
   # sudo stays in the current directory (-i: target's home), while run0 --user
-  # moves to the target's home. The "-" prefix keeps the command running if the
-  # target user cannot enter the directory. --chdir=/ stops run0 from sending its
-  # own default, which would override the property (needs systemd 258+; older
-  # versions fall back to the run0 default).
+  # moves to the target's home. Start in "/"; setup_wrapper enters the directory as
+  # the target user, and decides what to do if that is not possible.
+  run0_opts+=("--chdir=/")
   if $mode_login; then
-    work_dir="~"
+    # --chdir=/ stops run0 from sending its own default, which would override this
+    # property (needs systemd 258+; older versions fall back to the run0 default)
+    run0_opts+=("--property=WorkingDirectory=-~")
+  elif cd -P . 2>/dev/null && [[ "$PWD" == /* && "$PWD" -ef . ]]; then
+    # In a deleted directory cd succeeds, but PWD is useless.
+    # Not $(pwd -P): that would strip newlines from the end of the name
+    expected_dir="$PWD"
   else
-    work_dir="$(pwd -P 2>/dev/null)" || work_dir=""
-  fi
-  if [[ -n "$work_dir" ]]; then
-    run0_opts+=("--chdir=/" "--property=WorkingDirectory=-$work_dir")
+    echo "sudo: the current directory no longer exists or is not accessible; use -D directory" >&2
+    exit 1
   fi
 fi
 
@@ -668,30 +767,41 @@ if $mode_non_interactive; then
   run0_opts+=("--no-ask-password")
 fi
 
-# -H: Set home directory
-if $mode_set_home; then
-  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)" || true
-  if [[ -n "$target_home" ]]; then
-    run0_opts+=("--setenv=HOME=$target_home")
-  fi
-fi
-
 # Variables that -E does not carry over (prevents privilege escalation and dotfile hijacking).
 # Variables named explicitly (VAR=value, --preserve-env=list) are always forwarded.
 unsafe_env_regex='^(BASH_.*|_|IFS|PPID|UID|EUID|SHLVL|FUNCNAME|GROUPS|SHELLOPTS|BASHOPTS|ENV|CDPATH|GLOBIGNORE|HISTFILE|HISTCONTROL|HISTSIZE|PROMPT_COMMAND|PS[1-4]|PATH|LD_.*|DYLD_.*|LIBPATH|SHLIB_PATH|_RLD_.*|GCONV_PATH|GLIBC_TUNABLES|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_HOST_CONF|MALLOC_.*|PYTHON.*|PERL.*|RUBY.*|RUBYOPT|RUBYLIB|NODE_.*|LUA_.*|JAVA_.*|_JAVA_.*|PHP_.*|OPENSSL_.*|SSLKEYLOGFILE|SSL_CERT_.*|X509_CERT_.*|CURL_CA_BUNDLE|KRB5_.*|SYSTEMD_.*|SUDO_.*|TERMCAP|TERMINFO|TERMINFO_DIRS|INPUTRC|LOCPATH|NLSPATH|TZDIR|TMPDIR|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|XDG_RUNTIME_DIR|XDG_CONFIG_DIRS|XDG_DATA_DIRS|GIT_.*|PAGER|MANPAGER|EDITOR|VISUAL|KUBECONFIG|ZDOTDIR|XAUTHORITY|DBUS_.*|TEXINPUTS|GS_LIB|FPATH|COMP_.*|READLINE_.*|POSIXLY_CORRECT|PIP_.*|NPM_.*|YARN_.*|CARGO_.*|RUST_.*|DOTNET_.*|CONDA_.*|GOPATH|GOROOT|BROWSER|MAILER|LESSOPEN|LESSCLOSE|LESSCHARSET)$'
+# More paths to plugins, drivers, modules, startup files and credentials
+unsafe_env_regex+='|^(KRB5.*|GNUPGHOME|GTK_MODULES|GTK_PATH|GTK_EXE_PREFIX|GTK_DATA_PREFIX|GTK_IM_MODULE_FILE|GTK2?_RC_FILES|GDK_PIXBUF_MODULE.*|GIO_.*|GI_TYPELIB_PATH|GSETTINGS_.*|GST_.*|QT_PLUGIN_PATH|QT_QPA_PLATFORM_PLUGIN_PATH|QT_QPA_GENERIC_PLUGINS|QML.*|LIBGL_DRIVERS_PATH|GBM_BACKENDS_PATH|LIBVA_DRIVERS_PATH|VDPAU_DRIVER_PATH|VK_.*|__EGL_.*|OCL_ICD_.*|ALSA_CONFIG_.*|CLASSPATH|JDK_.*|MAVEN_.*|GRADLE_.*|GEM_.*|BUNDLE_.*|TCLLIBPATH|GUILE_.*|EMACSLOADPATH|R_.*|MAKEFLAGS|MAKEFILES|GNUMAKEFLAGS|GCC_EXEC_PREFIX|COMPILER_PATH|LIBRARY_PATH|CPATH|RUSTC.*|RUSTFLAGS|LESSKEY.*|MANPATH|MANOPT|EXINIT|VIM.*|MYVIMRC|SSH_ASKPASS.*|SHELL|TMP|TEMP|TMPPREFIX|TEMPDIR|PWD|OLDPWD|USER|LOGNAME)$'
+# State of the caller's own session and unit; it would misregister the new session
+unsafe_env_regex+='|^(XDG_STATE_HOME|XDG_AREA|XDG_SESSION_(ID|CLASS|PATH|DESKTOP)|XDG_SEAT.*|XDG_VTNR|NOTIFY_SOCKET|LISTEN_.*|WATCHDOG_.*|INVOCATION_ID|JOURNAL_STREAM|MAINPID|MANAGERPID.*|CREDENTIALS_DIRECTORY|MEMORY_PRESSURE_.*|(RUNTIME|STATE|CACHE|LOGS|CONFIGURATION)_DIRECTORY)$'
+
+# systemd shows a unit's environment to every local user, so -E leaves out names
+# that look like secrets and URLs with a password in them.
+secret_name_regex='TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY'
+secret_value_regex='://[^/@[:space:]]*:[^/@[:space:]]+@'
 
 if $preserve_all_env; then
-  while IFS='=' read -r var_name _; do
-    if [[ -n "$var_name" ]] && ! [[ "$var_name" =~ $unsafe_env_regex ]]; then
-      if [[ -n "${!var_name+x}" ]]; then
-        run0_opts+=("--setenv=${var_name}=${!var_name}")
-      fi
+  skipped_secrets=()
+  for var_name in "${!caller_env[@]}"; do
+    if [[ "$var_name" =~ $unsafe_env_regex ]] || ! is_forwardable "$var_name"; then
+      continue
     fi
-  done < <(compgen -e)
+    if [[ "${var_name^^}" =~ $secret_name_regex || "${caller_env[$var_name]}" =~ $secret_value_regex ]]; then
+      # Named in --preserve-env as well: forwarded below, nothing to report
+      if [[ " ${preserve_env_vars[*]} " != *" $var_name "* ]]; then
+        skipped_secrets+=("$var_name")
+      fi
+      continue
+    fi
+    forward_names+=("$var_name")
+  done
+  if [[ ${#skipped_secrets[@]} -gt 0 ]]; then
+    echo "sudo: -E: not forwarding possible secrets: ${skipped_secrets[*]} (use --preserve-env=NAME to forward)" >&2
+  fi
 fi
 
 # systemd sets these itself, after --setenv. When one is requested explicitly it
-# is applied through env(1), right before the command.
+# is applied by setup_wrapper, right before the command.
 env_prefix=()
 add_explicit_env() {
   case "${1%%=*}" in
@@ -700,18 +810,34 @@ add_explicit_env() {
   esac
 }
 
-if [[ ${#preserve_env_vars[@]} -gt 0 ]]; then
-  for v in "${preserve_env_vars[@]}"; do
-    if [[ -n "${!v+x}" ]]; then
-      add_explicit_env "${v}=${!v}"
+for v in "${preserve_env_vars[@]}"; do
+  if [[ -z "${caller_env[$v]+x}" ]]; then
+    continue
+  fi
+  case "$v" in
+    HOME|USER|LOGNAME|SHELL|XDG_RUNTIME_DIR) add_explicit_env "${v}=${caller_env[$v]}" ;;
+    *) forward_names+=("$v") ;;
+  esac
+done
+
+# Options for forward_names. "--setenv=NAME" makes run0 take the value from its own
+# environment, which keeps it out of the process list. That does not work for a name
+# that this script uses itself, so those are passed with their original value.
+build_env_opts() {
+  env_opts=()
+  for var in "${forward_names[@]}"; do
+    if [[ "$var" != "var" && -n "${!var+x}" && "${!var}" == "${caller_env[$var]}" ]]; then
+      env_opts+=("--setenv=$var")
+    else
+      env_opts+=("--setenv=${var}=${caller_env[$var]}")
     fi
   done
-fi
+}
 
 # Let root open windows in the caller's graphical session: root's home has no X
 # cookie, and a relative WAYLAND_DISPLAY needs the caller's XDG_RUNTIME_DIR.
 # Other target users cannot read these files, so nothing is passed for them.
-if [[ "$target_user" == "root" || "$target_user" == "0" ]]; then
+if [[ "$target_user" == "root" ]]; then
   if [[ -n "${DISPLAY:-}" ]]; then
     x_cookie="${XAUTHORITY:-${HOME:-}/.Xauthority}"
     if [[ -r "$x_cookie" ]]; then
@@ -723,14 +849,8 @@ if [[ "$target_user" == "root" || "$target_user" == "0" ]]; then
   fi
 fi
 
-# Standard SUDO variables
-run0_opts+=(
-  "--setenv=SUDO_USER=$(id -un 2>/dev/null || echo "${USER:-root}")"
-  "--setenv=SUDO_UID=$(id -u 2>/dev/null || echo "${UID:-0}")"
-  "--setenv=SUDO_GID=$(id -g 2>/dev/null || echo 0)"
-)
-
-# Secure default PATH (sudo secure_path emulation)
+# Secure default PATH (sudo secure_path emulation). SUDO_USER, SUDO_UID and SUDO_GID
+# are set by run0 itself.
 run0_opts+=("--setenv=PATH=$secure_path")
 
 # VAR=value from the command line comes last, so it wins (also for PATH)
@@ -747,6 +867,12 @@ fi
 
 # -v: Validate credentials
 if $mode_validate; then
+  if run0_has_timestamp_options; then
+    validate_opts=("-v")
+    if $mode_reset_timestamp; then validate_opts+=("-k"); fi
+    if $mode_non_interactive; then validate_opts+=("--no-ask-password"); fi
+    exec run0 "${validate_opts[@]}"
+  fi
   exec run0 "${run0_opts[@]}" -- true
 fi
 
@@ -762,7 +888,7 @@ if $mode_list; then
     if pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" >/dev/null 2>&1; then
       list_status=0
       echo "  Polkit status: Authorization available (active session / cached credentials)"
-    elif ! $mode_non_interactive && pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" --allow-user-interaction >/dev/null 2>&1; then
+    elif ! $mode_non_interactive && pkcheck --action-id org.freedesktop.systemd1.manage-units --process "$$" --allow-user-interaction --enable-internal-agent >/dev/null 2>&1; then
       list_status=0
       echo "  Polkit status: Authorization available (interactive authentication required)"
     else
@@ -804,19 +930,32 @@ set_sudo_command() {
 # the foreground until the unit starts; ExecStartPre then signals it to leave. If
 # authentication fails, run0 ends first and its exit status is returned.
 run_background() {
-  local kill_bin
+  local kill_bin run0_pid=""
   kill_bin="$(type -P kill)" || { echo "sudo: -b needs the kill program" >&2; exit 1; }
   trap 'exit 0' USR1
+  # Interrupted at the password prompt: take run0 along (background children ignore
+  # SIGINT). Otherwise the unit could still start and signal a PID that is no longer
+  # this script.
+  trap 'stop_background 129' HUP
+  trap 'stop_background 130' INT
+  trap 'stop_background 143' TERM
   run0_opts+=("--property=ExecStartPre=-+$kill_bin -USR1 $$")
-  run0 "${run0_opts[@]}" -- "$@" < /dev/null &
-  # Ctrl-C at the password prompt: background children ignore SIGINT
-  trap 'kill "$!" 2>/dev/null; exit 130' INT
-  wait "$!" || exit $?
+  run0 "${env_opts[@]}" "${run0_opts[@]}" -- "$@" < /dev/null &
+  run0_pid=$!
+  wait "$run0_pid" || exit $?
   exit 0
 }
 
-# Quote arguments for "shell -c". Like sudo, leave "$" active so that
-# sudo -i echo '$HOME' expands in the target shell.
+stop_background() {
+  if [[ -n "$run0_pid" ]]; then
+    kill "$run0_pid" 2>/dev/null || true
+  fi
+  exit "$1"
+}
+
+# Quote arguments for "shell -c", a single one too: the command is a simple command,
+# never shell code. Like sudo, leave "$" active so that sudo -i echo '$HOME' expands
+# in the target shell.
 quote_for_shell() {
   local quoted
   printf -v quoted "%q " "$@"
@@ -839,9 +978,27 @@ signal_status_wrapper='trap : INT QUIT TERM; "$@"; exit $?'
 watched_wrapper='("$1" --pid="$2" -f /dev/null; kill -INT 0) </dev/null >/dev/null 2>&1 &
 shift 2; '"$signal_status_wrapper"
 
+# Last step before the command, already as the target user. $1: directory to enter,
+# or empty. $2: "refuse" to stop if it could not be entered: root in "/" could hit
+# system files with a relative path (sshfs and other FUSE mounts shut root out).
+# Then NAME=value entries up to "--". No shell variables here, because they could
+# overwrite forwarded ones; env(1) would take a command path with "=" for a variable.
+# shellcheck disable=SC2016
+setup_wrapper='if [ -n "$1" ] && ! cd "$1" 2>/dev/null; then
+  if [ "$2" = refuse ]; then
+    echo "sudo: the target user cannot enter $1; use -D directory (such as -D /)" >&2
+    exit 1
+  fi
+  echo "sudo: the target user cannot enter $1; running in $(pwd)" >&2
+fi
+shift 2
+while [ "$1" != -- ]; do export "$1"; shift; done
+shift
+exec "$@"'
+
 # Final execution helper
 run_final() {
-  local command_path description tail_bin
+  local command_path description tail_bin on_bad_dir="warn"
   # Resolve here: run0 only sees the wrapper, and an absolute path also keeps the
   # wrapper from picking a shell builtin of the same name.
   if [[ "$1" != */* ]]; then
@@ -853,9 +1010,10 @@ run_final() {
   fi
   printf -v description "%q " "$@"
   run0_opts+=("--description=[sudo] ${description:0:200}")
-  if [[ ${#env_prefix[@]} -gt 0 ]]; then
-    set -- /usr/bin/env "${env_prefix[@]}" "$@"
+  if [[ "$target_user" == "root" ]]; then
+    on_bad_dir="refuse"
   fi
+  set -- /bin/sh -c "$setup_wrapper" sudo "$expected_dir" "$on_bad_dir" "${env_prefix[@]}" -- "$@"
   # Interactive shells handle signals themselves
   if ! $interactive_shell; then
     # run0 replaces this script and keeps its PID, except with -b
@@ -865,10 +1023,11 @@ run_final() {
       set -- /bin/sh -c "$signal_status_wrapper" sudo "$@"
     fi
   fi
+  build_env_opts
   if $mode_background; then
     run_background "$@"
   else
-    exec run0 "${run0_opts[@]}" -- "$@"
+    exec run0 "${env_opts[@]}" "${run0_opts[@]}" -- "$@"
   fi
 }
 
@@ -882,12 +1041,7 @@ if $mode_login; then
   else
     printf -v sudo_cmd_str "%q " "$@"
     set_sudo_command "${sudo_cmd_str% }"
-    if [[ $# -eq 1 ]]; then
-      cmd_args=("$target_shell" -l -c "$1")
-    else
-      cmd_args=("$target_shell" -l -c "$(quote_for_shell "$@")")
-    fi
-    run_final "${cmd_args[@]}"
+    run_final "$target_shell" -l -c "$(quote_for_shell "$@")"
   fi
 fi
 
@@ -910,12 +1064,7 @@ if $mode_shell; then
   else
     printf -v sudo_cmd_str "%q " "$@"
     set_sudo_command "${sudo_cmd_str% }"
-    if [[ $# -eq 1 ]]; then
-      cmd_args=("$shell_to_run" -c "$1")
-    else
-      cmd_args=("$shell_to_run" -c "$(quote_for_shell "$@")")
-    fi
-    run_final "${cmd_args[@]}"
+    run_final "$shell_to_run" -c "$(quote_for_shell "$@")"
   fi
 fi
 
